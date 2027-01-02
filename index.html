@@ -171,6 +171,7 @@ html[data-font-status="error"] #font-error{
   line-height:1.7;
   overflow-wrap:anywhere;
 }
+.font-error-actions{margin-top:18px}
 
 .hidden{display:none!important}
 .dim{color:var(--dim)}
@@ -1816,6 +1817,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     <div class="font-error-title">FONT LOAD FAILED</div>
     <div class="font-error-body">京华宋体未能载入。为避免在静默回退字体下继续游戏，启动已停止。</div>
     <div class="font-error-detail" id="font-error-detail"></div>
+    <div class="font-error-actions">
+      <button id="font-retry" class="term-btn" type="button">重试加载字体</button>
+    </div>
   </div>
 </div>
 
@@ -3883,15 +3887,52 @@ const FONT_STATE = {
   startedAt: 0,
   loadedAt: 0,
 };
+const FONT_LOAD_ATTEMPTS = 3;
+const FONT_RETRY_DELAY_MS = 400;
+
+function fontDelay(ms){
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function clearGameFontFaces(){
+  for (const face of Array.from(document.fonts)){
+    const family = String(face.family || "").replace(/^["']|["']$/g, "");
+    if (family === FONT_STATE.family || family === FONT_STATE.supplementFamily){
+      try { document.fonts.delete(face); } catch (err) {}
+    }
+  }
+}
 
 async function registerWebFont(url, family, unicodeRange){
+  const absoluteUrl = new URL(url, document.baseURI).href;
   const descriptors = { style: "normal", weight: "400", display: "block" };
   if (unicodeRange) descriptors.unicodeRange = unicodeRange;
-  const face = new FontFace(family, 'url("' + url + '")', descriptors);
-  document.fonts.add(face);
-  await face.load();
-  if (face.status !== "loaded") throw new Error("字体未能完成载入：" + family);
-  return face;
+  let lastError = null;
+  for (let attempt = 0; attempt < FONT_LOAD_ATTEMPTS; attempt++){
+    try {
+      let source;
+      if (location.protocol === "file:" || typeof fetch !== "function"){
+        /* Local file:// opens cannot use fetch(); use FontFace URL loading.
+           HTTP/HTTPS uses an ArrayBuffer so iOS Safari never has to resolve
+           a relative URL inside the FontFace constructor. */
+        const faceUrl = location.protocol === "file:" ? url : absoluteUrl;
+        source = 'url("' + faceUrl + '") format("woff2")';
+      } else {
+        const response = await fetch(absoluteUrl, { cache: "force-cache" });
+        if (!response.ok) throw new Error("字体请求失败：HTTP " + response.status);
+        source = await response.arrayBuffer();
+      }
+      const face = new FontFace(family, source, descriptors);
+      await face.load();
+      if (face.status !== "loaded") throw new Error("字体未能完成载入：" + family);
+      document.fonts.add(face);
+      return face;
+    } catch (err) {
+      lastError = err;
+      if (attempt < FONT_LOAD_ATTEMPTS - 1) await fontDelay(FONT_RETRY_DELAY_MS * (attempt + 1));
+    }
+  }
+  throw lastError || new Error("字体未能完成载入：" + family);
 }
 
 function showFontFailure(message){
@@ -3905,8 +3946,13 @@ function showFontFailure(message){
 
 async function loadGameFonts(){
   FONT_STATE.status = "loading";
+  FONT_STATE.error = "";
+  FONT_STATE.main = null;
+  FONT_STATE.supplement = null;
   FONT_STATE.startedAt = performance.now();
+  FONT_STATE.loadedAt = 0;
   document.documentElement.dataset.fontStatus = "loading";
+  clearGameFontFaces();
   try {
     const [main, supplement] = await Promise.all([
       registerWebFont(FONT_STATE.mainUrl, FONT_STATE.family),
@@ -3975,6 +4021,24 @@ async function bootApplication(){
   return true;
 }
 
+function bindFontRetry(){
+  const button = document.getElementById("font-retry");
+  if (!button) return;
+  button.addEventListener("click", async () => {
+    if (FONT_STATE.status === "loading") return;
+    button.disabled = true;
+    button.textContent = "正在重试…";
+    try {
+      await bootApplication();
+    } catch (err) {
+      console.error("[font] " + (err && err.message ? err.message : err));
+    } finally {
+      button.disabled = false;
+      button.textContent = "重试加载字体";
+    }
+  });
+}
+
 window.__vn = {
   ready: () => DSH_VN_READY,
   State, BGM,
@@ -3994,6 +4058,7 @@ window.__vn = {
   get phase(){ return phase; },
 };
 
+bindFontRetry();
 bootApplication();
 window.__terminal = window.__vn;
 
